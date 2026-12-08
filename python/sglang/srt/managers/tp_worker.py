@@ -736,7 +736,7 @@ class TpModelWorker(BaseTpWorker):
 
         if self.pp_group.is_last_rank:
             if (
-                envs.SGLANG_ENABLE_DUAL_WISP.get()
+                get_schedule().enable_dual_wisp
                 and batch is not None
                 and not is_verify
                 and folded is None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from typing import (
     List,
     Optional,
@@ -15,6 +16,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Derived,
 )
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
+from sglang.srt.environ import envs
 from sglang.srt.utils.common import human_readable_int
 
 
@@ -248,6 +250,15 @@ class Schedule(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    enable_dual_wisp: A[
+        bool,
+        Arg(
+            help="Enable Dual-WiSP for eligible three-token catalog beam searches. "
+            "Requires deterministic inference, synchronous decode, TP1, PP1, "
+            "single-token KV pages, and a single active request.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = msgspec.field(default_factory=lambda: bool(envs.SGLANG_ENABLE_DUAL_WISP.get()))
     num_continuous_decode_steps: A[
         Optional[int],
         Arg(

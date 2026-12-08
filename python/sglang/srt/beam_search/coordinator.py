@@ -278,7 +278,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 device=self.req_to_token_pool.device,
             )
         if (
-            envs.SGLANG_ENABLE_DUAL_WISP.get()
+            get_schedule().enable_dual_wisp
             and max_new_tokens == 3
             and 0 < user_params.n < beam_width
             and not stop_token_ids
