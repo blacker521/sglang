@@ -50,9 +50,16 @@ def _stable_final_topk(device: torch.device, width: int, candidate_width: int) -
 
 def try_dual_wisp(batch, original, runner):
     tail = batch.beam_tail
+    if tail is None or tail.num_base_rows != 1:
+        return None
+    group = tail.entries[0].group
+    trie = group.dual_wisp_constraint
+    width = group.beam_width
     if (
-        tail is None
-        or tail.num_base_rows != 1
+        trie is None
+        or width < 4
+        or group.num_generated != 1
+        or original.batch_size != width
         or not batch.forward_mode.is_decode()
         or not get_schedule().disable_overlap_schedule
         or get_parallel().tp_size != 1
@@ -67,16 +74,6 @@ def try_dual_wisp(batch, original, runner):
         or original.beam is None
         or original.beam.attention_metadata is not None
         or runner.forward_observer is not None
-    ):
-        return None
-    group = tail.entries[0].group
-    trie = group.dual_wisp_constraint
-    width = group.beam_width
-    if (
-        trie is None
-        or width < 4
-        or group.num_generated != 1
-        or original.batch_size != width
     ):
         return None
     # The scheduled root slots stay in place. A temporary suffix uses the

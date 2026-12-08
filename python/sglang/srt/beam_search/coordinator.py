@@ -86,6 +86,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# At these widths, full-width Dual-WiSP adds decode forwards without reducing
+# scoring work enough to offset their cost.
+_NATIVE_FULL_WIDTH_MAX_BEAM = 200
+
 
 def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
     # One logsumexp per piece: it is not batch-invariant on CUDA, and folding
@@ -281,6 +285,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             get_schedule().enable_dual_wisp
             and max_new_tokens == 3
             and 0 < user_params.n <= beam_width
+            and (user_params.n < beam_width or beam_width > _NATIVE_FULL_WIDTH_MAX_BEAM)
             and not stop_token_ids
         ):
             group.dual_wisp_constraint = self.trie_constraint
