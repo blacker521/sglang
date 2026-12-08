@@ -33,6 +33,7 @@ from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -46,6 +47,7 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
+    dual_wisp: Optional[tuple[SelectResult, FinalSelect]] = None
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:

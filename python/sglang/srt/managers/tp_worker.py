@@ -735,6 +735,17 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
+            if (
+                envs.SGLANG_ENABLE_DUAL_WISP.get()
+                and batch is not None
+                and not is_verify
+                and folded is None
+            ):
+                from sglang.srt.beam_search.dual_wisp_forward import try_dual_wisp
+
+                result = try_dual_wisp(batch, forward_batch, self.model_runner)
+                if result is not None:
+                    return result
             out = self.model_runner.forward(
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,

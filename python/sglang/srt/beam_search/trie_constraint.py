@@ -108,6 +108,14 @@ class BeamTrieConstraint:
         level_cardinalities: tuple[int, int, int],
     ):
         self.config = config
+        self.prefix_token_starts = torch.tensor(
+            [
+                config.token_start_for_depth(depth)
+                for depth in range(config.num_codebooks - 1)
+            ],
+            dtype=torch.int64,
+            device=root_mask.device,
+        )
         self.root_mask = root_mask
         self.level1_masks = level1_masks
         self.level2_masks = level2_masks

@@ -277,6 +277,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 dtype=torch.int64,
                 device=self.req_to_token_pool.device,
             )
+        if (
+            envs.SGLANG_ENABLE_DUAL_WISP.get()
+            and max_new_tokens == 3
+            and 0 < user_params.n < beam_width
+            and not stop_token_ids
+        ):
+            group.dual_wisp_constraint = self.trie_constraint
         group.leader = req
         group.prompt_len = prompt_len
 
@@ -445,6 +452,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
+        if capture.dual_wisp is not None:
+            group = tail.entries[0].group
+            first, final = capture.dual_wisp
+            group.advance_frontier(first, batch.forward_iter)
+            group.advance_final_frontier(final, batch.forward_iter)
+            return
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if group.retired or group.state != BeamGroupState.DECODING:
