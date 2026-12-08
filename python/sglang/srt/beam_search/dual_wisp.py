@@ -19,6 +19,8 @@ from dataclasses import dataclass
 
 import torch
 
+from sglang.srt.beam_search.joint_select import FinalSelect, select_final_topk
+
 Candidates = tuple[torch.Tensor, torch.Tensor]
 
 
@@ -30,6 +32,13 @@ class DualWiSPCandidates:
     final_tokens: torch.Tensor
     final_scores: torch.Tensor
     final_select_width: int
+    final_selection: FinalSelect | None = None
+
+
+def _has_topk_ties(scores: torch.Tensor, ranked: torch.Tensor) -> torch.Tensor:
+    return (ranked[:-1] == ranked[1:]).any() | (
+        (scores >= ranked[-1]).sum() > ranked.numel()
+    )
 
 
 def dual_wisp_candidates(
@@ -57,6 +66,7 @@ def dual_wisp_candidates(
     address the first-token KV for a second-token forward.
     """
     draft = min(draft_width, width // 2)
+    full_width = num_return == width and score_mixed is not None
     device = roots.device
     indices = torch.arange(width, device=device)
     order = root_scores.argsort(descending=True)
@@ -104,6 +114,18 @@ def dual_wisp_candidates(
 
     joint = root_scores[:, None] + first_scores
     selected = joint.flatten().topk(width)
+    if (
+        full_width
+        and not stable_final_topk
+        and repair.numel() < remaining.numel()
+        and bool(_has_topk_ties(joint, selected.values))
+    ):
+        # A generic topk can reorder ties when below-cutoff values change.
+        omitted = remaining[~repair_mask]
+        first_tokens[omitted], first_scores[omitted] = score(
+            1, roots[omitted, None], omitted
+        )
+        selected = (root_scores[:, None] + first_scores).flatten().topk(width)
     flat = selected.indices
     parent = flat // candidate_width
     prefixes = torch.stack((roots[parent], first_tokens.flatten()[flat]), dim=1)
@@ -116,12 +138,42 @@ def dual_wisp_candidates(
     cached_bound = (
         (selected.values[:, None] + cached_scores).flatten().topk(num_return).values[-1]
     )
-    tail = indices[(~cached) & (selected.values >= cached_bound)]
+    tail_mask = (~cached) & (selected.values >= cached_bound)
+    tail = indices[tail_mask]
     final_tokens = early_tokens[slots]
     if tail.numel():
         tokens, scores = score(2, prefixes[tail], parent[tail])
         final_tokens[tail] = tokens
         cached_scores[tail] = scores
+
+    if full_width:
+        # Mixed repair already certified the native middle beam. Every omitted
+        # terminal row lies strictly below the provisional Bth score, including
+        # when the final Bth score is tied. Rank once in the native layout.
+        final = select_final_topk(selected.values, cached_scores, final_tokens, width)
+        if not stable_final_topk:
+            pruned = ~(cached | tail_mask)
+            if bool(
+                pruned.any()
+                & _has_topk_ties(
+                    selected.values[:, None] + cached_scores, final.cum_logprobs
+                )
+            ):
+                omitted = indices[pruned]
+                final_tokens[omitted], cached_scores[omitted] = score(
+                    2, prefixes[omitted], parent[omitted]
+                )
+                final = select_final_topk(
+                    selected.values, cached_scores, final_tokens, width
+                )
+        if not bool(
+            torch.isfinite(selected.values[-1])
+            & torch.isfinite(final.cum_logprobs).all()
+        ):
+            return None
+        return DualWiSPCandidates(
+            parent, selected.values, prefixes, final_tokens, cached_scores, width, final
+        )
 
     final_joint = (selected.values[:, None] + cached_scores).flatten()
     ranked = final_joint.topk(num_return + 1).values

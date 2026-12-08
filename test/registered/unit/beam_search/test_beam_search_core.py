@@ -20,6 +20,7 @@ from sglang.srt.beam_search import (
     materialize_tokens,
     select_final_topk,
 )
+from sglang.srt.beam_search.dual_wisp import dual_wisp_candidates
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -119,6 +120,79 @@ class TestJointSelectGolden(CustomTestCase):
         self.assertEqual(sel.parent_idx.tolist(), [0, 0])
         for actual, expected in zip(sel.cum_logprobs.tolist(), [-0.1, -0.2]):
             self.assertAlmostEqual(actual, expected, places=5)
+
+
+class TestDualWiSPFullWidth(CustomTestCase):
+    def test_prunes_below_cutoff_and_completes_uncertified_ties(self):
+        width = 8
+        roots = torch.arange(width)
+        root_scores = torch.tensor([0.0, -2.125, -3.25, -9, -10, -11, -12, -13])
+        middle_scores = -roots.float().expand(width, width)
+        middle_tokens = roots.expand(width, width) + width
+        leaf_scores = torch.full((width, width, width), -4.0)
+        leaf_scores[0, 0] = -torch.arange(1, width + 1) / 4
+        leaf_scores[0, 2, 0] = -0.125
+        leaf_tokens = roots.expand(width, width) + 2 * width
+        scored = {1: 0, 2: 0}
+
+        def score(depth, prefixes, parents):
+            scored[depth] += len(parents)
+            if depth == 1:
+                return middle_tokens[parents], middle_scores[parents]
+            return (
+                leaf_tokens[: len(parents)],
+                leaf_scores[parents, prefixes[:, 1] - width],
+            )
+
+        def score_mixed(repair, spine, parents, _initial):
+            return score(1, roots[repair, None], repair), score(2, spine, parents)
+
+        def assert_native_selection():
+            result = dual_wisp_candidates(
+                roots,
+                root_scores,
+                width,
+                width,
+                width,
+                score,
+                score_mixed,
+                draft_width=2,
+            )
+            middle = select_final_topk(root_scores, middle_scores, middle_tokens, width)
+            expected = select_final_topk(
+                middle.cum_logprobs,
+                leaf_scores[middle.parent_idx, middle.tokens - width],
+                leaf_tokens,
+                width,
+            )
+            self.assertIsNotNone(result)
+            torch.testing.assert_close(result.middle_parents, middle.parent_idx)
+            torch.testing.assert_close(result.prefixes[:, 1], middle.tokens)
+            self.assertIsNotNone(result.final_selection)
+            torch.testing.assert_close(result.final_selection.tokens, expected.tokens)
+            torch.testing.assert_close(
+                result.final_selection.parent_idx, expected.parent_idx
+            )
+            torch.testing.assert_close(
+                result.final_selection.cum_logprobs,
+                expected.cum_logprobs,
+                atol=0,
+                rtol=0,
+            )
+
+        assert_native_selection()
+        self.assertEqual(scored, {1: 3, 2: 3})
+
+        # Its bound equals the cutoff, and its score ties the Bth score.
+        leaf_scores[0, 2, 0] = 0
+        scored.update({1: 0, 2: 0})
+        assert_native_selection()
+        self.assertEqual(scored, {1: 3, 2: width})
+
+        root_scores[1] = -2
+        scored.update({1: 0, 2: 0})
+        assert_native_selection()
+        self.assertEqual(scored, {1: width, 2: width})
 
 
 class TestJointSelectDifferential(CustomTestCase):

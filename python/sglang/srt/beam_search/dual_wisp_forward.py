@@ -243,12 +243,14 @@ def try_dual_wisp(batch, original, runner):
         candidates.prefixes[:, 1],
         width,
     )
-    final = select_final_topk(
-        first.new_cum_logprobs,
-        candidates.final_scores,
-        candidates.final_tokens,
-        candidates.final_select_width,
-    )
+    final = candidates.final_selection
+    if final is None:
+        final = select_final_topk(
+            first.new_cum_logprobs,
+            candidates.final_scores,
+            candidates.final_tokens,
+            candidates.final_select_width,
+        )
     if candidates.final_select_width > group.num_return:
         k = group.num_return
         final = FinalSelect(

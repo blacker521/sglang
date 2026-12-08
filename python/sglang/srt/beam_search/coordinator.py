@@ -280,7 +280,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if (
             get_schedule().enable_dual_wisp
             and max_new_tokens == 3
-            and 0 < user_params.n < beam_width
+            and 0 < user_params.n <= beam_width
             and not stop_token_ids
         ):
             group.dual_wisp_constraint = self.trie_constraint
