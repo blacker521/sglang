@@ -317,3 +317,54 @@ class Spec(msgspec.Struct):
         int,
         "Fail startup if the tokenized external ngram corpus exceeds this many tokens. Tune this based on your CPU memory budget.",
     ] = 10000000
+
+    # -------------------------------------------------------------------------
+    # Beam search TriSpec-BB (exact branch-and-bound trie speculative decoding)
+    # -------------------------------------------------------------------------
+    enable_beam_trispec: A[
+        bool,
+        "Enable TriSpec-BB (exact dual-certificate branch-and-bound with zero-training "
+        "OnlineBayes witness scouting) for wide trie-constrained beam search. "
+        "Mathematically lossless top-n selection when n < beam_width. Off by default.",
+    ] = False
+    beam_trispec_online_bayes: A[
+        bool,
+        Arg(
+            help="Enable zero-training OnlineBayes witness estimation inside "
+            "--enable-beam-trispec. Pass --no-beam-trispec-online-bayes to use "
+            "static trie structural priors only.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True
+    beam_trispec_min_beam_width: A[
+        int,
+        "Minimum request beam_width to activate TriSpec-BB when --enable-beam-trispec is enabled.",
+    ] = 256
+    beam_trispec_initial_width: A[
+        Optional[int],
+        "Optional fixed initial depth-1 scouting width for --enable-beam-trispec. "
+        "When unset, chosen adaptively from OnlineBayes witness estimates.",
+    ] = None
+    beam_trispec_d2_chunk_width: A[
+        Optional[int],
+        "Optional fixed depth-2 probe width for --enable-beam-trispec. "
+        "When unset, chosen adaptively from OnlineBayes witness estimates.",
+    ] = None
+    beam_trispec_max_wave_width: A[
+        int,
+        "Maximum active decode rows per wave for a single TriSpec-BB request "
+        "(larger residuals are automatically chunked while remaining 100% lossless).",
+    ] = 1024
+    beam_trispec_legal_renorm: A[
+        bool,
+        Arg(
+            cli_name="--beam-legal-set-normalization",
+            aliases=["--beam-trispec-legal-renorm"],
+            help=(
+                "Use legal-set normalization over each prefix's legal trie children. "
+                "Applies to trie-constrained beam search and TriSpec-BB. "
+                "With TriSpec-BB, unary children can be resolved without a forward "
+                "pass, including when beam_width == n. Off by default."
+            ),
+        ),
+    ] = False

@@ -59,10 +59,39 @@ def _scatter_fixed(src: torch.Tensor, slot: torch.Tensor, size: int) -> torch.Te
     return buf[:size]
 
 
-def _ranked_candidates(cum_logprobs, top_logprobs, top_tokens, num_out):
+def topk_by_score_and_rank(scores, k, ranks):
+    """Select by FP32 score descending, then an unsigned 32-bit rank ascending."""
+    # Map float bits to integers in numeric order, with both zeros tied. Packing
+    # the rank changes neither the score nor the ordering of near-equal scores.
+    bits = scores.view(torch.int32)
+    ordered_bits = torch.where(bits < 0, -(1 << 31) - bits, bits)
+    keys = (ordered_bits.to(torch.int64) << 32) | ((1 << 32) - 1 - ranks)
+    idx = keys.topk(k, dim=-1, sorted=True).indices
+    return scores.gather(-1, idx), idx
+
+
+def trie_extension_ranks(prefix_codes, top_tokens, codebook_size):
+    """Compress lexicographic prefix order to row ranks before adding the child."""
+    if prefix_codes.shape[1] == 0:
+        return top_tokens
+    prefix_keys = prefix_codes[:, 0]
+    if prefix_codes.shape[1] == 2:
+        prefix_keys = prefix_keys * codebook_size + prefix_codes[:, 1]
+    row_rank = prefix_keys.argsort(stable=True).argsort()
+    # The absolute token offset is constant at a given trie depth.
+    return row_rank[:, None] * codebook_size + top_tokens
+
+
+def _ranked_candidates(cum_logprobs, top_logprobs, top_tokens, num_out, tie_ranks):
     num_candidates = top_logprobs.shape[1]
     scores = cum_logprobs.unsqueeze(1) + top_logprobs
-    cand_scores, cand_idx = scores.reshape(-1).topk(num_out, sorted=True)
+    flat_scores = scores.reshape(-1)
+    if tie_ranks is None:
+        cand_scores, cand_idx = flat_scores.topk(num_out, sorted=True)
+    else:
+        cand_scores, cand_idx = topk_by_score_and_rank(
+            flat_scores, num_out, tie_ranks.reshape(-1)
+        )
     parent = cand_idx // num_candidates
     tokens = top_tokens.reshape(-1).gather(0, cand_idx)
     return cand_scores, parent, tokens
@@ -75,6 +104,8 @@ def joint_select(
     stop_token_ids: torch.Tensor,  # [num_stop] int64, may be empty (ignore_eos)
     beam_width: int,
     num_output_candidates: int | None = None,
+    *,
+    tie_ranks: torch.Tensor | None = None,
 ) -> SelectResult:
     num_candidates = (
         top_logprobs.shape[1]
@@ -84,7 +115,7 @@ def joint_select(
     k = beam_width
 
     cand_scores, parent, tokens = _ranked_candidates(
-        cum_logprobs, top_logprobs, top_tokens, num_candidates
+        cum_logprobs, top_logprobs, top_tokens, num_candidates, tie_ranks
     )
 
     if stop_token_ids.numel() == 0 and num_candidates >= k:
@@ -132,10 +163,12 @@ def select_final_topk(
     top_logprobs: torch.Tensor,  # [num_rows, num_candidates] float32
     top_tokens: torch.Tensor,  # [num_rows, num_candidates] int64
     beam_width: int,
+    *,
+    tie_ranks: torch.Tensor | None = None,
 ) -> FinalSelect:
     """Length-terminated step: the best beam_width extensions all finish. No
     stop check needed -- the caller decides this step from the step counter."""
     cand_scores, parent, tokens = _ranked_candidates(
-        cum_logprobs, top_logprobs, top_tokens, beam_width
+        cum_logprobs, top_logprobs, top_tokens, beam_width, tie_ranks
     )
     return FinalSelect(tokens=tokens, parent_idx=parent, cum_logprobs=cand_scores)

@@ -70,6 +70,25 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
     if not entries:
         return
 
+    # TriSpec waves may rewind leader seq_lens (e.g., prompt_len for a residual
+    # D1 wave or prompt_len + 1 for a D2 wave) before repeating across members.
+    trispec_updates = [
+        (entry.leader_idx, entry.group.trispec.target_pre_decode_seq_len)
+        for entry in entries
+        if getattr(entry.group, "trispec", None) is not None
+    ]
+    if trispec_updates:
+        batch.seq_lens = batch.seq_lens.clone()
+        batch.orig_seq_lens = batch.orig_seq_lens.clone()
+        if batch.seq_lens_cpu is not None:
+            batch.seq_lens_cpu = batch.seq_lens_cpu.clone()
+        for idx, target_len in trispec_updates:
+            batch.seq_lens[idx] = target_len
+            batch.orig_seq_lens[idx] = target_len
+            if batch.seq_lens_cpu is not None:
+                batch.seq_lens_cpu[idx] = target_len
+            batch.reqs[idx].kv.set_row_len(target_len)
+
     leader_idx_dev = async_h2d(leader_idx, dtype=torch.int64, device=batch.device)
     widths_dev = async_h2d(widths, dtype=torch.int64, device=batch.device)
 

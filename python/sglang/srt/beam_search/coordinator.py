@@ -53,9 +53,14 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.joint_select import (
+    joint_select,
+    select_final_topk,
+    trie_extension_ranks,
+)
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+from sglang.srt.beam_search.trispec import TriSpecConfig, TriSpecEngine
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
@@ -130,6 +135,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     future_map: FutureMap
 
     trie_constraint: Optional[BeamTrieConstraint] = None
+    trispec_config: Optional[TriSpecConfig] = None
+    trispec_engine: Optional[TriSpecEngine] = None
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
@@ -143,12 +150,37 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
+            if self.trispec_config is not None and self.trispec_config.enabled:
+                self.trispec_engine = TriSpecEngine(
+                    self.trie_constraint,
+                    self.trispec_config,
+                    torch.device(self.req_to_token_pool.device),
+                )
             if envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get():
                 from sglang.srt.beam_search.selection_cuda_graph import (
                     TrieSelectionGraphCache,
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
+
+    def batch_needs_early_process(self, batch: ScheduleBatch) -> bool:
+        """Whether ``batch`` contains an active TriSpec group whose next wave
+        shape depends on this forward's output."""
+        if self.trispec_engine is None or self._num_live_groups == 0:
+            return False
+        for r in batch.reqs:
+            group = r.beam_group
+            if group is None or group.trispec is None:
+                continue
+            st = group.trispec
+            # Final wave (already launch_done) or static prefill wave1 (already
+            # spawned on launch path) needs no early sync barrier!
+            if st.launch_done or st.finished:
+                continue
+            if batch.forward_mode.is_extend() and st.wide_static_wave1:
+                continue
+            return True
+        return False
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""
@@ -219,9 +251,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             and 2 * beam_width > self.model_config.vocab_size
         ):
             return f"beam_width ({beam_width}) is too large for the vocabulary."
-        if beam_width > self.req_to_token_pool.size:
+        use_trispec = (
+            self.trispec_engine is not None
+            and self.trie_constraint is not None
+            and self.trispec_engine.should_enable_for_request(
+                beam_width, user_params.n
+            )
+        )
+        if use_trispec and self.trispec_engine.config.legal_renorm and user_params.n * 2 >= beam_width:
+            required_row_slots = beam_width
+        else:
+            required_row_slots = (
+                min(beam_width, self.trispec_engine.config.max_wave_width)
+                if use_trispec
+                else beam_width
+            )
+        if required_row_slots > self.req_to_token_pool.size:
             return (
-                f"beam_width ({beam_width}) needs {beam_width} req-to-token slots "
+                f"beam_width ({beam_width}) needs {required_row_slots} req-to-token slots "
                 f"but the pool holds only {self.req_to_token_pool.size}. Reduce "
                 f"beam_width or raise --max-running-requests."
             )
@@ -253,11 +300,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     f"{config.num_codebooks}; got {max_new_tokens}."
                 )
             # Trie groups always decode max_new_tokens steps, so this bound is exact.
-            required_kv_slots = (
-                prompt_len
-                + beam_width * max(max_new_tokens - 1, 0)
-                + self.token_to_kv_pool_allocator.page_size
-            )
+            if use_trispec:
+                required_kv_slots = (
+                    prompt_len
+                    + beam_width
+                    + required_row_slots
+                    + self.token_to_kv_pool_allocator.page_size
+                )
+            else:
+                required_kv_slots = (
+                    prompt_len
+                    + beam_width * max(max_new_tokens - 1, 0)
+                    + self.token_to_kv_pool_allocator.page_size
+                )
             if required_kv_slots >= self.token_to_kv_pool_allocator.size:
                 return (
                     f"beam_width ({beam_width}) with prompt length {prompt_len} and "
@@ -295,13 +350,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 dtype=torch.int64,
                 device=self.req_to_token_pool.device,
             )
+            if use_trispec:
+                group.trispec = self.trispec_engine.create_group_state(
+                    beam_width=beam_width,
+                    num_return=user_params.n,
+                    prompt_len=prompt_len,
+                    max_pool_rows=self.req_to_token_pool.size,
+                )
         group.leader = req
         group.prompt_len = prompt_len
 
         # Neutralize the leader's row params (raw log_softmax scoring, no
         # self-finish path); the user's semantics now live on the group.
         neutral = neutral_member_sampling_params(user_params)
-        neutral.max_new_tokens = max_new_tokens + MEMBER_LENGTH_MARGIN
+        neutral.max_new_tokens = (
+            max(max_new_tokens + MEMBER_LENGTH_MARGIN, 64)
+            if use_trispec
+            else max_new_tokens + MEMBER_LENGTH_MARGIN
+        )
         neutral.no_stop_trim = user_params.no_stop_trim
         req.sampling_params = neutral
         req.beam_group = group
@@ -320,14 +386,25 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """pending_member_rows over a request list, e.g. the prefill being built."""
         if self._num_live_groups == 0:
             return 0
-        return sum(
-            r.beam_group.beam_width - 1
-            for r in reqs
-            if r.beam_group is not None
-            and r.beam_group.member_rows is None
-            and not r.beam_group.retired
-            and not r.finished()
-        )
+        total = 0
+        for r in reqs:
+            group = r.beam_group
+            if group is None or group.retired or r.finished():
+                continue
+            if group.trispec is not None:
+                # Reserve headroom up to max_active_rows so dynamic wave growth
+                # never exhausts req_to_token_pool under concurrent load. Once
+                # the group enters its final D2 wave (or launch is done), it
+                # will never grow its row count again.
+                if not (
+                    group.trispec.is_final_wave
+                    or group.trispec.launch_done
+                    or group.trispec.finished
+                ):
+                    total += max(0, group.max_active_rows - 1 - group.num_member_rows)
+            elif group.member_rows is None:
+                total += group.beam_width - 1
+        return total
 
     @staticmethod
     def _collect_stop_token_ids(req: Req, user_params, *, vocab_size: int) -> List[int]:
@@ -394,6 +471,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """Launch half of the leader's prefill tick: first selection, member-row
         spawn, and the relay overwrite (the sampled token is void)."""
         group: BeamGroup = req.beam_group
+        if group.trispec is not None:
+            assert self.trispec_engine is not None
+            self.trispec_engine.stage_prefill(
+                group,
+                logits_output.beam.leader_logits[pos : pos + 1],
+                self._capture_normalizers(
+                    logits_output.beam,
+                    leader_slice=slice(pos, pos + 1),
+                ),
+                tick,
+                resize_rows_fn=self._resize_trispec_member_rows,
+                stash_tokens_fn=self._stash_next_tokens,
+            )
+            return
         top_logprobs, top_tokens = self.group_topk_logprobs(
             group,
             [logits_output.beam.leader_logits[pos : pos + 1]],
@@ -425,9 +516,66 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if req.to_finish is not None:
             self._abort_group(group)
             return
+        if group.trispec is not None:
+            assert self.trispec_engine is not None
+            if self.trispec_engine.commit_prefill(
+                group,
+                resize_rows_fn=self._resize_trispec_member_rows,
+                stash_tokens_fn=self._stash_next_tokens,
+            ):
+                self._finish_group(group)
+            return
         self._reclaim_orphans(group, up_to_tick)
         if group.commit_pending(up_to_tick):
             self._finish_group(group)
+
+    def _resize_trispec_member_rows(self, group: BeamGroup, total_width: int) -> None:
+        """Resize a TriSpec group's active req_to_token member rows to ``total_width - 1``."""
+        assert total_width >= 2
+        need_members = total_width - 1
+        cur_members = group.num_member_rows
+        if cur_members == need_members:
+            return
+        leader = group.leader
+        assert leader is not None
+        device = self.req_to_token_pool.device
+        storage = self._storage()
+        if cur_members < need_members:
+            extra = need_members - cur_members
+            new_rows = storage.take_rows(extra)
+            assert new_rows is not None, (
+                f"TriSpec resize needs {extra} req-to-token slots but only "
+                f"{self.req_to_token_pool.available_size()} are free."
+            )
+            new_rows_cpu = torch.tensor(
+                new_rows,
+                dtype=torch.int64,
+                pin_memory=torch.device(device).type == "cuda",
+            )
+            new_rows_dev = new_rows_cpu.to(device, non_blocking=True)
+            alias_members_prompt_kv(
+                self.req_to_token_pool.req_to_token,
+                new_rows_dev,
+                leader.kv.req_pool_idx,
+                group.prompt_len,
+            )
+            if group.member_rows is None:
+                group.member_rows = new_rows_dev
+                group.member_rows_cpu = new_rows_cpu
+                leader_row = async_h2d(
+                    [leader.kv.req_pool_idx], dtype=torch.int64, device=device
+                )
+                group.all_rows = torch.cat([leader_row, group.member_rows])
+            else:
+                group.member_rows = torch.cat([group.member_rows, new_rows_dev])
+                group.member_rows_cpu = torch.cat([group.member_rows_cpu, new_rows_cpu])
+                group.all_rows = torch.cat([group.all_rows, new_rows_dev])
+        else:
+            drop_rows = group.member_rows_cpu[need_members:].tolist()
+            storage.release_rows(drop_rows)
+            group.member_rows = group.member_rows[:need_members].contiguous()
+            group.member_rows_cpu = group.member_rows_cpu[:need_members].contiguous()
+            group.all_rows = group.all_rows[:total_width].contiguous()
 
     def _spawn_member_rows(self, group: BeamGroup, leader: Req) -> None:
         rows = self._storage().take_rows(group.beam_width - 1)
@@ -476,6 +624,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 leader_slice=slice(gi, gi + 1),
                 tail_slice=slice(entry.start, entry.end),
             )
+            if group.trispec is not None:
+                assert self.trispec_engine is not None
+                self.trispec_engine.stage_decode_wave(
+                    group,
+                    pieces,
+                    normalizers,
+                    self.req_to_token_pool.req_to_token,
+                    batch.forward_iter,
+                )
+                continue
             selected = None
             if self._trie_selection_graph_cache is not None:
                 selected = self._trie_selection_graph_cache.select(
@@ -507,6 +665,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             if req.to_finish is not None:
                 self._abort_group(group)
                 continue
+            if group.trispec is not None:
+                assert self.trispec_engine is not None
+                if self.trispec_engine.commit_decode(
+                    group,
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    storage=self._storage(),
+                    resize_rows_fn=self._resize_trispec_member_rows,
+                    stash_tokens_fn=self._stash_next_tokens,
+                ):
+                    self._finish_group(group)
+                continue
             if group.commit_pending(forward_iter):
                 self._finish_group(group)
 
@@ -518,11 +687,20 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         tick: int,
     ):
         k = group.beam_width
+        tie_ranks = None
+        if self.trie_constraint is not None:
+            tie_ranks = trie_extension_ranks(
+                group.trie_prefix_codes, top_tokens, self.trie_constraint.config.codebook_size
+            )
         if group.next_step_is_final():
             # parent_idx is None on a final step: every selection finishes, so
             # no row moves onto another's slots.
             fsel = select_final_topk(
-                group.frontier_cum_logprobs, top_logprobs, top_tokens, k
+                group.frontier_cum_logprobs,
+                top_logprobs,
+                top_tokens,
+                k,
+                tie_ranks=tie_ranks,
             )
             group.advance_final_frontier(fsel, tick)
             return fsel.tokens, None
@@ -535,6 +713,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_output_candidates=(
                 k if self.trie_constraint is not None else group.num_candidates
             ),
+            tie_ranks=tie_ranks,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:
@@ -576,12 +755,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
         assert group.num_generated < self.trie_constraint.config.num_codebooks
+        legal_renorm = bool(
+            self.trispec_config is not None
+            and self.trispec_config.legal_renorm
+        )
         return self.trie_constraint.topk_logprobs(
             pieces,
             group.trie_prefix_codes,
             group.num_generated,
             group.beam_width,
             normalizers,
+            legal_renorm=legal_renorm,
+            cumulative_logprobs=group.frontier_cum_logprobs,
         )
 
     def _apply_survivors(
@@ -638,10 +823,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _finish_group(self, group: BeamGroup) -> None:
         # The leader carries the best sequence's finish reason.
+        group.state = BeamGroupState.FINISHED
         group.final_results = group.finalize()
-        top = group.final_results[0]
+        top = group.final_results[0] if group.final_results else None
         leader = group.leader
-        if top.matched_token is not None:
+        if top is not None and top.matched_token is not None:
             leader.finish_outside_step(FINISH_MATCHED_TOKEN(matched=top.matched_token))
         else:
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))

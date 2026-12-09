@@ -35,6 +35,7 @@ from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.trispec import TriSpecGroupState
     from sglang.srt.managers.req import Req
 
 
@@ -87,6 +88,8 @@ class BeamGroup:
 
         self.frontier_cum_logprobs = torch.zeros(1, dtype=torch.float32, device=device)
         self.trie_prefix_codes: Optional[torch.Tensor] = None
+        # Optional TriSpec-BB per-request state (None when TriSpec is off).
+        self.trispec: Optional[TriSpecGroupState] = None
         self.leaves: List[Optional[BeamNode]] = [None]  # parents of the next tokens
         # num_generated is the launch half's count, num_committed the deferred
         # half's (the true length); generated may lead by one under overlap.
@@ -136,9 +139,28 @@ class BeamGroup:
     def num_member_rows(self) -> int:
         return 0 if self.member_rows is None else self.member_rows.shape[0]
 
+    @property
+    def max_active_rows(self) -> int:
+        """Maximum physical req_to_token rows this group can occupy simultaneously."""
+        if self.trispec is not None:
+            return self.trispec.max_wave_width
+        return self.beam_width
+
+    def active_trie_level(self, max_level: int) -> int:
+        """Codebook depth for the upcoming decode forward."""
+        if self.trispec is not None:
+            return min(max(self.trispec.active_depth, 0), max_level)
+        return min(self.num_generated, max_level)
+
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the
         generic per-req sum already counts."""
+        if self.trispec is not None:
+            leader = self.leader
+            if leader is None:
+                return 0
+            leader_decode = max(leader.kv.kv_allocated_len - self.prompt_len, 0)
+            return self.trispec.owned_decode_kv_count - leader_decode
         if self.all_rows is None:
             return 0
         end = self.leader.kv.kv_allocated_len
@@ -154,6 +176,8 @@ class BeamGroup:
         also once the group has retired."""
         if not self.device_history or self.retired:
             return None
+        if self.trispec is not None:
+            return self.trispec.remaining_decode_slot_budget()
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
         return self.beam_width * remaining_steps
@@ -164,6 +188,8 @@ class BeamGroup:
 
     def launch_complete(self) -> bool:
         """Whether the launch half has already staged the terminal selection."""
+        if self.trispec is not None:
+            return self.trispec.launch_done or self.trispec.finished
         return self.num_generated >= self.max_new_tokens
 
     def advance_frontier(self, sel: SelectResult, tick: int = 0) -> None:
@@ -310,6 +336,8 @@ class BeamGroup:
 
     def finalize(self) -> List[BeamResult]:
         """Materialize the top beam_width sequences, best score first."""
+        if self.trispec is not None:
+            return getattr(self, "final_results", [])
         assert self.state == BeamGroupState.FINISHED
         if self.device_history:
             assert self._device_final_tokens is not None

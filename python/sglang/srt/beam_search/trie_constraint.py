@@ -22,6 +22,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from sglang.srt.beam_search.joint_select import topk_by_score_and_rank
 from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 
 _MAX_DENSE_LEVEL2_MASK_BYTES = 512 * 1024**2
@@ -353,6 +354,9 @@ class BeamTrieConstraint:
         depth: int,
         num_candidates: int,
         normalizers: Optional[Sequence[torch.Tensor]] = None,
+        *,
+        legal_renorm: bool = False,
+        cumulative_logprobs: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Score valid children from dense or compact normalized logits.
 
@@ -371,6 +375,7 @@ class BeamTrieConstraint:
         masks = None if sparse_cuda else self.valid_child_mask(prefix_codes, depth)
         token_start = self.config.token_start_for_depth(depth)
         size = self.config.codebook_size
+        child_ranks = torch.arange(size, device=pieces[0].device)
         vals, toks = [], []
         row_start = 0
         if normalizers is not None and len(normalizers) != len(pieces):
@@ -384,16 +389,17 @@ class BeamTrieConstraint:
             x = piece.float()
             compact = x.shape[1] == size
             if compact:
-                if normalizers is None:
-                    raise ValueError(
-                        "Compact beam trie logits require full-vocabulary "
-                        "normalizer metadata"
-                    )
-                normalizer = normalizers[piece_index]
-                if normalizer.shape != (rows, 2):
-                    raise ValueError(
-                        "Beam trie normalizer rows must match compact logits"
-                    )
+                if not legal_renorm:
+                    if normalizers is None:
+                        raise ValueError(
+                            "Compact beam trie logits require full-vocabulary "
+                            "normalizer metadata"
+                        )
+                    normalizer = normalizers[piece_index]
+                    if normalizer.shape != (rows, 2):
+                        raise ValueError(
+                            "Beam trie normalizer rows must match compact logits"
+                        )
                 codebook_logits = x
             else:
                 token_end = token_start + size
@@ -418,15 +424,22 @@ class BeamTrieConstraint:
                     keepdim=True,
                 )
             k = min(num_candidates, size)
-            v, t = torch.topk(candidates, k, dim=-1)
-            # Wide beams can retain score-dead (-inf) candidates. Keep their
-            # token IDs on-trie so a later decode never indexes an empty prefix.
-            t = torch.where(torch.isneginf(v), fallback, t)
-            if compact:
-                vals.append((v - normalizer[:, :1].float()) - normalizer[:, 1:].float())
+            if legal_renorm:
+                logprobs = candidates - torch.logsumexp(candidates, dim=-1, keepdim=True)
+            elif compact:
+                logprobs = (candidates - normalizer[:, :1].float()) - normalizer[:, 1:].float()
             else:
-                vals.append(v - torch.logsumexp(x, dim=-1, keepdim=True))
-            toks.append(t + token_start)
+                logprobs = candidates - torch.logsumexp(x, dim=-1, keepdim=True)
+            scores = logprobs
+            if cumulative_logprobs is not None:
+                # Adding the prefix score can create FP32 ties at the per-row
+                # cutoff, so use the same rounded sum as joint beam selection.
+                scores = scores + cumulative_logprobs[row_start - rows : row_start, None]
+            _, tokens = topk_by_score_and_rank(scores, k, child_ranks)
+            values = logprobs.gather(-1, tokens)
+            vals.append(values)
+            # Keep score-dead padding on-trie for subsequent prefix lookups.
+            toks.append(torch.where(torch.isneginf(values), fallback, tokens) + token_start)
         if row_start != prefix_codes.shape[0]:
             raise ValueError(
                 f"Beam logits rows ({row_start}) do not match trie prefix rows "

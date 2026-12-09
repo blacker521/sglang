@@ -605,5 +605,12 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "enable_beam_trispec",
+    "beam_trispec_online_bayes",
+    "beam_trispec_min_beam_width",
+    "beam_trispec_initial_width",
+    "beam_trispec_d2_chunk_width",
+    "beam_trispec_max_wave_width",
+    "beam_trispec_legal_renorm",
 )
 # fmt: on

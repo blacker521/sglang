@@ -84,6 +84,7 @@ import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.beam_search.trispec import TriSpecConfig
 from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -2551,6 +2552,7 @@ class Scheduler(
             or last_batch.custom_logit_processor_needs_sync(
                 mixed_chunk=self.is_mixed_chunk
             )
+            or self.beam_coordinator.batch_needs_early_process(last_batch)
         )
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
@@ -3335,6 +3337,7 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             future_map=self.future_map,
+            trispec_config=TriSpecConfig.from_runtime_context(),
         )
 
     def init_request_retirer(self) -> None:
@@ -5467,7 +5470,7 @@ class Scheduler(
 
             running_bs = len(running_batch.reqs)
             candidate_beam_width = (
-                req.beam_group.beam_width if req.beam_group is not None else None
+                req.beam_group.max_active_rows if req.beam_group is not None else None
             )
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(

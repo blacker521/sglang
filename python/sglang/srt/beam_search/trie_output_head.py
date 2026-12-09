@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 class BeamTrieHeadOutput(msgspec.Struct, frozen=True):
     logits: torch.Tensor
-    normalizer: torch.Tensor
+    normalizer: Optional[torch.Tensor]
 
 
 def configure_model_trie_output_heads(
@@ -58,7 +58,10 @@ def configure_model_trie_output_heads(
     if config is None:
         return False
     from sglang.srt.layers.logits_processor import LogitsProcessor
-    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+
+    spec = get_spec()
+    legal_renorm = bool(getattr(spec, "beam_trispec_legal_renorm", False))
 
     reason = None
     if device != "cuda":
@@ -78,7 +81,11 @@ def configure_model_trie_output_heads(
     for module in model.modules():
         if isinstance(module, LogitsProcessor):
             module.beam_trie_output_head = (
-                BeamTrieOutputHead(config, module.vocab_size) if enabled else None
+                BeamTrieOutputHead(
+                    config, module.vocab_size, legal_renorm=legal_renorm
+                )
+                if enabled
+                else None
             )
             configured += 1
     if enabled and configured == 0:
@@ -87,7 +94,9 @@ def configure_model_trie_output_heads(
             "generation model has no compatible LogitsProcessor"
         )
     if enabled:
-        logger.info("Beam trie: compact SID output head on")
+        logger.info(
+            "Beam trie: compact SID output head on (legal_renorm=%s)", legal_renorm
+        )
     else:
         logger.info(
             "Beam trie: compact SID output head off (%s); dense LM head", reason
@@ -205,10 +214,10 @@ def build_trie_row_levels(
         assert beam_trie_config is not None
         max_level = beam_trie_config.num_codebooks - 1
         row_levels = [
-            min(req.beam_group.num_generated, max_level) for req in batch.reqs
+            req.beam_group.active_trie_level(max_level) for req in batch.reqs
         ]
         for entry in batch.beam_tail.entries:
-            level = min(entry.group.num_generated, max_level)
+            level = entry.group.active_trie_level(max_level)
             row_levels.extend([level] * (entry.end - entry.start))
         assert len(row_levels) == len(batch.seq_lens)
         return async_h2d(row_levels, dtype=torch.int64, device=batch.device)
@@ -223,10 +232,13 @@ class BeamTrieOutputHead:
         config: TrieOutputHeadConfig,
         vocab_size: int,
         chunk_size: int = _DEFAULT_NORMALIZER_CHUNK_SIZE,
+        *,
+        legal_renorm: bool = False,
     ):
         self.config = config
         self.vocab_size = vocab_size
         self.chunk_size = chunk_size
+        self.legal_renorm = bool(legal_renorm)
 
     def project_mixed(
         self,
@@ -261,7 +273,14 @@ class BeamTrieOutputHead:
                 hidden_states.shape[0], device=hidden_states.device
             )
             logits = all_logits[row_indices, depths]
-        normalizer = self._stream_normalizer(hidden_states, weight, project, transform)
+        if self.legal_renorm:
+            # Legal-set normalization uses only legal trie children downstream;
+            # skip the full-vocabulary streamed normalizer GEMMs.
+            normalizer = None
+        else:
+            normalizer = self._stream_normalizer(
+                hidden_states, weight, project, transform
+            )
         return BeamTrieHeadOutput(logits, normalizer)
 
     def _stream_normalizer(

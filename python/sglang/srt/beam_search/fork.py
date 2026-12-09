@@ -84,6 +84,29 @@ def free_member_rows(group, storage) -> None:
     """Release the decode-suffix KV plus the member row slots through the KV
     storage. Idempotent; must run while the leader's kv info still carries the
     lockstep allocated length."""
+    state = getattr(group, "trispec", None)
+    if state is not None:
+        to_free = []
+        if state.all_d1_kv_slots:
+            to_free.extend(state.all_d1_kv_slots)
+            state.all_d1_kv_slots.clear()
+        if state.inflight_d2_kv_slots is not None:
+            to_free.append(state.inflight_d2_kv_slots)
+            state.inflight_d2_kv_slots = None
+        if to_free:
+            slots = torch.cat(to_free, dim=0).unique()
+            if slots.numel() > 0:
+                storage.free_tokens(slots)
+        state.owned_decode_kv_count = 0
+        state.staged = None
+        if group.leader is not None:
+            group.leader.kv.set_row_len(group.prompt_len)
+        if group.member_rows_cpu is not None:
+            storage.release_rows(group.member_rows_cpu.tolist())
+            group.member_rows = None
+            group.member_rows_cpu = None
+            group.all_rows = None
+        return
     if group.member_rows is None:
         return
     leader = group.leader
