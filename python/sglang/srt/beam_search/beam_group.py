@@ -52,6 +52,13 @@ class CompletedBeam(msgspec.Struct):
     matched_token: Optional[int]  # stop token that ended it; None = length / cutoff
 
 
+class SpecFinalSelect(msgspec.Struct):
+    """Complete speculative Top-K result produced atomically at prefill relay."""
+
+    tokens_matrix: torch.Tensor  # [K, L] int64
+    cum_logprobs: torch.Tensor  # [K] float32
+
+
 class BeamResult(msgspec.Struct):
     """One output sequence of a finished group."""
 
@@ -95,6 +102,7 @@ class BeamGroup:
         self.completed: List[CompletedBeam] = []
         self.state = BeamGroupState.DECODING
         self.device_history = device_history
+        self.flashspec_greedy = False
         self._device_tokens: List[torch.Tensor] = []
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
@@ -181,6 +189,14 @@ class BeamGroup:
         self.num_generated += 1
         self._pending_steps.append((tick, sel))
 
+    def advance_spec_final_frontier(
+        self, sel: SpecFinalSelect, tick: int = 0
+    ) -> None:
+        """Stage a complete speculative Top-K result that finishes all L steps."""
+        assert self.state == BeamGroupState.DECODING
+        self.num_generated = self.max_new_tokens
+        self._pending_steps.append((tick, sel))
+
     def last_staged_selection(self):
         """The most recently staged selection (SelectResult or FinalSelect)."""
         return self._pending_steps[-1][1]
@@ -202,11 +218,12 @@ class BeamGroup:
             if up_to_tick is not None and tick > up_to_tick:
                 break
             self._pending_steps.pop(0)
-            finished = (
-                self._commit_final(sel)
-                if isinstance(sel, FinalSelect)
-                else self._commit_step(sel)
-            )
+            if isinstance(sel, SpecFinalSelect):
+                finished = self._commit_spec_final(sel)
+            elif isinstance(sel, FinalSelect):
+                finished = self._commit_final(sel)
+            else:
+                finished = self._commit_step(sel)
             if finished:
                 self._pending_steps.clear()
                 return True
@@ -252,6 +269,19 @@ class BeamGroup:
             self.state = BeamGroupState.FINISHED
             return True
         return False
+
+    def _commit_spec_final(self, sel: SpecFinalSelect) -> bool:
+        self._device_final_tokens = sel.tokens_matrix
+        self._device_final_cum_logprobs = sel.cum_logprobs
+        self._device_tokens.clear()
+        self._device_parents.clear()
+        self.num_committed = (
+            int(sel.tokens_matrix.shape[1])
+            if sel.tokens_matrix.ndim == 2
+            else self.max_new_tokens
+        )
+        self.state = BeamGroupState.FINISHED
+        return True
 
     def _commit_final(self, sel: FinalSelect) -> bool:
         new_len = self.num_committed + 1
@@ -311,7 +341,7 @@ class BeamGroup:
     def finalize(self) -> List[BeamResult]:
         """Materialize the top beam_width sequences, best score first."""
         assert self.state == BeamGroupState.FINISHED
-        if self.device_history:
+        if self.device_history or self._device_final_tokens is not None:
             assert self._device_final_tokens is not None
             assert self._device_final_cum_logprobs is not None
             token_rows = self._device_final_tokens.tolist()

@@ -151,6 +151,7 @@ def compute_beam_trie_logits(
         project,
         transform,
         use_grouped_projection=not processor.use_fp32_lm_head,
+        compute_normalizer=not logits_metadata.skip_beam_normalizer,
     )
     # Match the dense path: logit_scale runs in the LM-head dtype, then
     # scoring and softcapping consume FP32 logits.
@@ -236,6 +237,7 @@ class BeamTrieOutputHead:
         project: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         transform: Callable[[torch.Tensor], torch.Tensor],
         use_grouped_projection: bool = False,
+        compute_normalizer: bool = True,
     ) -> BeamTrieHeadOutput:
         start = self.config.token_start
         end = self.config.token_end
@@ -261,7 +263,11 @@ class BeamTrieOutputHead:
                 hidden_states.shape[0], device=hidden_states.device
             )
             logits = all_logits[row_indices, depths]
-        normalizer = self._stream_normalizer(hidden_states, weight, project, transform)
+        normalizer = (
+            self._stream_normalizer(hidden_states, weight, project, transform)
+            if compute_normalizer
+            else None
+        )
         return BeamTrieHeadOutput(logits, normalizer)
 
     def _stream_normalizer(

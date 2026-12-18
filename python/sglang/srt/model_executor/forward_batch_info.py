@@ -1095,6 +1095,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
             beam = build_beam_forward_inputs(batch, model_runner)
+        elif (
+            batch.forward_mode.is_extend()
+            and envs.SGLANG_ENABLE_BEAM_FLASHSPEC.get()
+            and envs.SGLANG_BEAM_FLASHSPEC_DRAFT_MODE.get() == "eagle_attn"
+            and any(req.beam_group is not None for req in batch.reqs)
+        ):
+            capture_hidden_mode = max(capture_hidden_mode, CaptureHiddenMode.LAST)
 
         # TODO(seq-lens-removal): the whole ScheduleBatch seq_lens family
         # (incl. seq_lens_sum) is slated for removal in favor of kv-committed

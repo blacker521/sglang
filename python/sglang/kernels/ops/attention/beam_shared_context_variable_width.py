@@ -286,6 +286,7 @@ def _attend_decode_steps(
     k_buffer,
     v_buffer,
     decode_slots,
+    row_decode_lens,
     first_step,
     end_step,
     kv_head,
@@ -302,12 +303,17 @@ def _attend_decode_steps(
     BLOCK_D: tl.constexpr,
     INT64_KV_OFFSETS: tl.constexpr,
 ):
-    """Attend decode steps [first_step, end_step); returns the softmax state."""
+    """Attend decode steps [first_step, end_step) with per-row depth masking.
+
+    Supports both uniform lockstep beams and mixed-depth speculative trees
+    ([D1 | D2 | D3]) where rows in the same tile have distinct decode_lens.
+    """
     dim_offsets = tl.arange(0, BLOCK_D)
-    kv_mask = beam_mask[:, None] & (dim_offsets < HEAD_DIM)[None, :]
     negative_infinity = -float("inf")
     for step_idx in range(first_step, end_step):
-        slots = tl.load(decode_slots + step_idx, mask=beam_mask, other=0)
+        step_mask = beam_mask & (step_idx < row_decode_lens)
+        kv_mask = step_mask[:, None] & (dim_offsets < HEAD_DIM)[None, :]
+        slots = tl.load(decode_slots + step_idx, mask=step_mask, other=0)
         if INT64_KV_OFFSETS:
             slots = slots.to(tl.int64)
         k_values = _load_kv(
@@ -329,8 +335,8 @@ def _attend_decode_steps(
             stride_head=stride_v_head,
         )
         scores = tl.sum(q_values.to(tl.float32) * k_values.to(tl.float32), axis=1)
-        scores = tl.where(beam_mask, scores, negative_infinity)
-        max_values, normalizers, accumulator = attend_beam_token(
+        scores = tl.where(step_mask, scores, negative_infinity)
+        next_max, next_norm, next_acc = attend_beam_token(
             scores=scores,
             v_values=v_values,
             max_values=max_values,
@@ -338,6 +344,9 @@ def _attend_decode_steps(
             accumulator=accumulator,
             softmax_scale_log2=softmax_scale_log2,
         )
+        max_values = tl.where(step_mask, next_max, max_values)
+        normalizers = tl.where(step_mask, next_norm, normalizers)
+        accumulator = tl.where(step_mask[:, None], next_acc, accumulator)
     return max_values, normalizers, accumulator
 
 
@@ -422,7 +431,13 @@ def attend_tile(
     )
 
     # A beam's generated tokens follow the prompt in the beam's own pool row.
-    decode_len = tl.load(seq_lens + leader_row).to(tl.int32) - prompt_len
+    # Load per-row decode lengths so mixed-depth trees ([D1|D2|D3]) and lockstep
+    # uniform beams share the exact same kernel without extra launches.
+    row_decode_lens = (
+        tl.load(seq_lens + rows, mask=beam_mask, other=prompt_len).to(tl.int32)
+        - prompt_len
+    )
+    decode_len = tl.max(row_decode_lens, axis=0)
     beam_pool_rows = tl.load(req_pool_indices + rows, mask=beam_mask, other=0).to(
         tl.int64
     )
@@ -431,6 +446,7 @@ def attend_tile(
         k_buffer=k_buffer,
         v_buffer=v_buffer,
         decode_slots=req_to_token + beam_pool_rows * stride_req_to_token + prompt_len,
+        row_decode_lens=row_decode_lens,
         first_step=tl.maximum(work_start - num_prompt_blocks, 0),
         end_step=tl.minimum(work_end - num_prompt_blocks, decode_len),
         kv_head=kv_head,

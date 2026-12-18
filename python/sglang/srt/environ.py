@@ -811,6 +811,23 @@ class Envs:
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
     # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
+    # Opt-in FlashSpec Tree-BSA speculative decoding for trie-conditioned GenRec beam search.
+    SGLANG_ENABLE_BEAM_FLASHSPEC = EnvBool(False)
+    # FlashSpec drafter: "level0" (training-free trie + prompt recency) or "eagle_attn" (1L/2L KV-reuse).
+    SGLANG_BEAM_FLASHSPEC_DRAFT_MODE = EnvStr("level0")
+    # Optional checkpoint path when SGLANG_BEAM_FLASHSPEC_DRAFT_MODE == "eagle_attn".
+    SGLANG_BEAM_FLASHSPEC_DRAFT_CKPT = EnvStr(None)
+    # Extra verification margin: repair prefixes above tau_K - delta. This is
+    # a score bound, not a guarantee of bitwise parity across GPU kernels.
+    SGLANG_BEAM_FLASHSPEC_SLACK_DELTA = EnvFloat(0.0)
+    # Skip exact repair pass and return certified/1-pass Top-K directly for strict SLA serving.
+    SGLANG_BEAM_FLASHSPEC_STRICT_1PASS = EnvBool(False)
+    # Regime-aware concurrency ceiling; higher concurrent beam batches fall back to serial decode.
+    SGLANG_BEAM_FLASHSPEC_MAX_CONCURRENCY = EnvInt(2)
+    # Codebook scoring mode: "fr-full" (exact full-vocab log_softmax) or "fr-legal" (legal children only).
+    SGLANG_BEAM_FLASHSPEC_SCORING_MODE = EnvStr("fr-full")
+    # Capture and replay per-bucket CUDA graphs for FlashSpec tree verification passes.
+    SGLANG_BEAM_FLASHSPEC_USE_CUDA_GRAPH = EnvBool(True)
     # Tokens per request the fixed-width beam graphs hold; needed without a trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
 

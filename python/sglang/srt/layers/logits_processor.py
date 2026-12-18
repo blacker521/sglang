@@ -476,6 +476,7 @@ class LogitsMetadata:
     # The only reader of these logits takes them in the LM head's dtype: skip the
     # fp32 copy where the processor can.
     logits_in_lm_head_dtype: bool = False
+    skip_beam_normalizer: bool = False
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -549,6 +550,10 @@ class LogitsMetadata:
             logits_in_lm_head_dtype=(
                 forward_batch.beam is not None
                 and forward_batch.beam.logits_in_lm_head_dtype
+            ),
+            skip_beam_normalizer=(
+                forward_batch.beam is not None
+                and forward_batch.beam.skip_beam_normalizer
             ),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,

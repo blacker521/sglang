@@ -46,6 +46,7 @@ class BeamLogitsCapture(msgspec.Struct):
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
     leader_normalizer: Optional[torch.Tensor] = None
     tail_normalizer: Optional[torch.Tensor] = None
+    leader_hidden_states: Optional[torch.Tensor] = None
 
 
 def _copy_leader_rows(tensor: torch.Tensor, rows: List[int]) -> torch.Tensor:
@@ -120,11 +121,13 @@ def capture_pre_sample_logits(
         leader_rows = [i for i, r in enumerate(batch.reqs) if r.beam_group is not None]
         if leader_rows:
             normalizer = logits_output.beam_normalizer
+            hidden = logits_output.hidden_states
             if is_beam_only_batch(batch):
                 logits_output.beam = BeamLogitsCapture(
                     leader_logits=logits_output.next_token_logits,
                     leader_rows=leader_rows,
                     leader_normalizer=normalizer,
+                    leader_hidden_states=hidden,
                 )
             else:
                 logits_output.beam = BeamLogitsCapture(
@@ -135,6 +138,11 @@ def capture_pre_sample_logits(
                     leader_normalizer=(
                         _copy_leader_rows(normalizer, leader_rows)
                         if normalizer is not None
+                        else None
+                    ),
+                    leader_hidden_states=(
+                        _copy_leader_rows(hidden, leader_rows)
+                        if hidden is not None
                         else None
                     ),
                 )

@@ -38,7 +38,7 @@ tick. Commits are tick-gated; BeamGroup.commit_pending documents why.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
 import msgspec
 import torch
@@ -128,6 +128,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     tree_cache: BasePrefixCache
     future_map: FutureMap
+    model_runner: Optional[Any] = None
 
     trie_constraint: Optional[BeamTrieConstraint] = None
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
@@ -135,6 +136,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
     # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
     _use_fast_vocab_selection: bool = False
+    flashspec_runner: Optional[Any] = None
 
     def __post_init__(self) -> None:
         self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
@@ -149,6 +151,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
+        if envs.SGLANG_ENABLE_BEAM_FLASHSPEC.get():
+            from sglang.srt.beam_search.flashspec.config import FlashSpecConfig
+            from sglang.srt.beam_search.flashspec.runner import FlashSpecBeamRunner
+
+            self.flashspec_runner = FlashSpecBeamRunner(
+                config=FlashSpecConfig.from_envs(),
+                trie_constraint=self.trie_constraint,
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                model_runner=self.model_runner,
+            )
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""
@@ -297,6 +310,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
         group.leader = req
         group.prompt_len = prompt_len
+        # SamplingParams maps temperature=0 to top_k=1 before neutralization.
+        group.flashspec_greedy = getattr(user_params, "top_k", None) == 1
 
         # Neutralize the leader's row params (raw log_softmax scoring, no
         # self-finish path); the user's semantics now live on the group.
@@ -384,6 +399,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     req, leader_pos[i], logits_output, tick=batch.forward_iter
                 )
 
+    @property
+    def flashspec_stats(self):
+        return (
+            self.flashspec_runner.stats.as_dict()
+            if self.flashspec_runner is not None
+            else None
+        )
+
     def select_leader_prefill(
         self,
         req: Req,
@@ -394,6 +417,40 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """Launch half of the leader's prefill tick: first selection, member-row
         spawn, and the relay overwrite (the sampled token is void)."""
         group: BeamGroup = req.beam_group
+        if self.flashspec_runner is not None:
+            beam_cap = logits_output.beam
+            leader_norm = (
+                beam_cap.leader_normalizer[pos : pos + 1]
+                if beam_cap.leader_normalizer is not None
+                else None
+            )
+            leader_hidden = (
+                beam_cap.leader_hidden_states[pos : pos + 1]
+                if beam_cap.leader_hidden_states is not None
+                else None
+            )
+            spec_sel = self.flashspec_runner.try_speculate_prefill(
+                req=req,
+                group=group,
+                leader_logits=beam_cap.leader_logits[pos : pos + 1],
+                leader_normalizer=leader_norm,
+                leader_hidden_states=leader_hidden,
+                num_live_groups=self._num_live_groups,
+            )
+            if spec_sel is not None:
+                group.advance_spec_final_frontier(spec_sel, tick)
+                rows = async_h2d(
+                    [req.kv.req_pool_idx],
+                    dtype=torch.int64,
+                    device=self.req_to_token_pool.device,
+                )
+                first_tok = (
+                    spec_sel.tokens_matrix[:1, 0]
+                    if spec_sel.tokens_matrix.numel() > 0
+                    else torch.zeros(1, dtype=torch.int64, device=rows.device)
+                )
+                self._stash_next_tokens(rows, first_tok)
+                return
         top_logprobs, top_tokens = self.group_topk_logprobs(
             group,
             [logits_output.beam.leader_logits[pos : pos + 1]],

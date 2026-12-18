@@ -135,6 +135,12 @@ class SchedulerInternalStateController:
 
     def _add_speculative(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
+        # Beam speculation runs independently of the text speculative worker.
+        coordinator = getattr(scheduler, "beam_coordinator", None)
+        if coordinator is not None:
+            stats = coordinator.flashspec_stats
+            if stats is not None:
+                state["beam_flashspec"] = stats
         if scheduler.spec_algorithm.is_none():
             return
         accept_length = self._average_accept_length()

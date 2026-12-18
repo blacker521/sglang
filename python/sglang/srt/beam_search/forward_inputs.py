@@ -46,6 +46,9 @@ class BeamForwardInputs:
     # Ask for the logits as the LM head wrote them, without an fp32 copy; the
     # LogitsProcessor decides whether it can.
     logits_in_lm_head_dtype: bool = False
+    # Only set by the speculative runner on its private tree forwards.
+    tree_attention_metadata: Optional[object] = None
+    skip_beam_normalizer: bool = False
 
 
 def asks_logits_in_lm_head_dtype(

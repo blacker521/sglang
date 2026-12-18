@@ -3417,6 +3417,7 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             future_map=self.future_map,
+            model_runner=self.tp_worker.model_runner,
         )
 
     def init_request_retirer(self) -> None:
